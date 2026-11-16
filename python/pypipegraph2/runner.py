@@ -43,7 +43,6 @@ watcher_ignored_processes = None
 watcher_session_id = None
 
 
-
 def get_same_session_id_processes():
     for proc in psutil.process_iter():
         try:
@@ -191,11 +190,11 @@ class Runner:
         with _with_changed_global_pipegraph(JobCollector(job_graph.run_mode)):
             self.job_graph = job_graph
             self.jobs = job_graph.jobs.copy()
-            #print("Now cloning job_inputs")
+            # print("Now cloning job_inputs")
             self.job_inputs = copy.deepcopy(
                 job_graph.job_inputs
             )  # job_graph.job_inputs.copy()
-            #print(self.job_inputs)
+            # print(self.job_inputs)
             self.outputs_to_job_ids = job_graph.outputs_to_job_ids.copy()
             self.next_job_number = self.job_graph.next_job_number
             self.core_lock = CoreLock(job_graph.cores)
@@ -458,8 +457,10 @@ class Runner:
 
             while True:
                 # ljt("Waiting for evaluation done")
-                if event_happend := self.main_thread_event.wait(5):  # todo: timeout, sanity checks.
-                    self.main_thread_event.clear() # fine to clear even on timeout
+                if event_happend := self.main_thread_event.wait(
+                    5
+                ):  # todo: timeout, sanity checks.
+                    self.main_thread_event.clear()  # fine to clear even on timeout
                     if self.evaluation_done:
                         # ljt(f"evaluation done happend? {self.stopped}")
                         break
@@ -772,11 +773,9 @@ class Runner:
                         RunMode.CONSOLE_INTERACTIVE,
                     ):
                         formated = stacks._format_rich_traceback_fallback(
-                                False, True, skip_ppg=True
-                            ).replace("\n", "\n\t")
-                        console.print(
-                            formated
-                        )
+                            False, True, skip_ppg=True
+                        ).replace("\n", "\n\t")
+                        console.print(formated)
                     else:
                         log_warning(
                             stacks._format_rich_traceback_fallback(False, False)
@@ -799,7 +798,7 @@ class Runner:
         cwd = (
             os.getcwd()
         )  # so we can detect if the job cahnges the cwd (don't do that!)
-        fake_lock = FakeLock() # we use this when a job failed previously, since we mark it fail without consuming cpu again?
+        fake_lock = FakeLock()  # we use this when a job failed previously, since we mark it fail without consuming cpu again?
         try:
             try:
                 while not (self.stopped or self.aborted):
@@ -1079,13 +1078,15 @@ class Runner:
                                         )
                                     failed = False
                                 except Exception as e:
-                                    if 'Internal error' in str(e):
+                                    if "Internal error" in str(e):
                                         raise e
                                     else:
                                         log_error(
-                                        f"Recording job success failed for {job_id}. Likely constraint violation?: Message was '{e}'"
-                                    )
-                                    with self.evaluator_lock:  # just so we don't mess up the file.
+                                            f"Recording job success failed for {job_id}. Likely constraint violation?: Message was '{e}'"
+                                        )
+                                    with (
+                                        self.evaluator_lock
+                                    ):  # just so we don't mess up the file.
                                         log_filename = (
                                             self.job_graph.dir_config.error_dir
                                             / self.job_graph.time_str
