@@ -111,6 +111,27 @@ Before the fixes, a 4-minute AFL run (2.9M execs) found all three buckets
 (149 crashes); with both fixes in, all 227 historical crash inputs pass and
 fresh AFL runs find nothing.
 
+### ephemeral_input_skipped_upstream (fuzz_interleave, field bug 2026-11-27) — **fixed 2026-11-27**
+
+Hand-encoded from a real pipeline failure (a `DictEntryLoadingJob` ran
+although its upstream `DictEntryLoadingJob` had been skipped -> `KeyError`).
+Found by the **ephemeral input** oracle; the older oracles all pass on it.
+
+    N0 load (eph) -> N2 frame (eph) -> N3 (output) <- N1 (always)
+    N0            -> N4 (output)
+
+Run 2 only toggles N1's output. N0 is `ReadyButDelayed`, sees N2
+`NotReady(Validated)` and N4 `FinishedSkipped` and skips - before N1 finished
+and N3 turned out to require N2, which then ran without N0.
+
+**Fix:** a validated ephemeral downstream only counts as "doesn't need me"
+once its *own* downstream requirement status is `No`
+(`downstream_requirement_status` recurses into validated ephemeral
+downstreams; `all_downstreams_validated_or_upstream_failed` waits for it).
+See `test_ephemeral_ran_without_its_ephemeral_upstream` in `src/tests.rs`
+and `test_20261127_ephemeral_ran_without_its_ephemeral_upstream` in
+`tests/test_from_the_field.py`.
+
 ### interleave_deadlock_* (fuzz_interleave, campaign 2026-06-12) — **fixed 2026-06-12**
 
 A longer `fuzz_interleave` campaign (`out_interleave/`, ~250M execs/instance
@@ -192,9 +213,14 @@ oracles**:
   Output job whose output was missing on disk at run start must have run,
 * **convergence**: an unchanged re-run after a clean, fully successful run
   must not run any Output job, and every Ephemeral it does run must have a
-  direct downstream that also ran.
+  direct downstream that also ran,
+* **ephemeral input**: when any job starts, each of its Ephemeral upstreams
+  must have finished successfully *in this run* and not been cleaned up yet
+  (an ephemeral's output only lives in memory for the run).
+  `verify_order_was_topological` is satisfied by a *skipped* upstream, so it
+  does not catch this.
 
-The last two catch spurious-rerun / missed-rerun logic bugs — a bug class
+The last three catch spurious-rerun / missed-rerun logic bugs — a bug class
 that never deadlocks and is invisible to `fuzz_history`.
 
 ## Input encoding

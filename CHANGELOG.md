@@ -1,5 +1,14 @@
 # Changelog
 
+## Version 3.5.1
+
+### Bug fixes
+
+* An ephemeral job (e.g. a ``DataLoadingJob``) could run although its ephemeral
+  upstream had been skipped (-> ``KeyError``/``AttributeError`` on the missing
+  data), when only an output job further down had changed and the upstream had
+  a second, up-to-date consumer.
+
 ## Version 3.5.0
 
 ### New features

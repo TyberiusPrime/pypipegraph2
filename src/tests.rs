@@ -3374,3 +3374,96 @@ fn test_interleave_deadlock_d_skipped_output_multi() {
     }
     let _ = (&history, &done);
 }
+
+/// Like drive_run_to_completion, but serial, and checking that no ephemeral
+/// starts before every ephemeral upstream has actually run *in this run*
+/// (an ephemeral's output only exists in memory while the run lasts).
+/// Returns the start order.
+fn drive_run_checking_ephemeral_upstreams(
+    g: &mut PPGEvaluator<StrategyForTesting>,
+    on_disk: &Rc<RefCell<FxHashSet<String>>>,
+    ephemeral_upstreams: &[(&str, &str)], // (upstream, downstream)
+    outputs: &[(&str, &str)],
+) -> Vec<String> {
+    let outputs: FxHashMap<&str, &str> = outputs.iter().copied().collect();
+    let mut started: Vec<String> = Vec::new();
+    let mut guard = 0;
+    while !g.is_finished() {
+        let mut ready: Vec<String> = g.query_ready_to_run().into_iter().collect();
+        ready.sort();
+        assert!(
+            !ready.is_empty(),
+            "DEADLOCK: run not finished, nothing ready to run, nothing running"
+        );
+        let job = ready[0].clone();
+        for (up, down) in ephemeral_upstreams {
+            if *down == job {
+                assert!(
+                    started.iter().any(|s| s == up),
+                    "ephemeral {} started, but its ephemeral upstream {} did not run in this run. Started so far: {:?}",
+                    down,
+                    up,
+                    started
+                );
+            }
+        }
+        g.event_now_running(&job).unwrap();
+        started.push(job.clone());
+        let out = outputs
+            .get(job.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("out_{}", job));
+        g.event_job_finished_success(&job, out).unwrap();
+        on_disk.borrow_mut().insert(job.clone());
+        let mut cu: Vec<String> = g.query_ready_for_cleanup().into_iter().collect();
+        cu.sort();
+        for c in cu {
+            g.event_job_cleanup_done(&c).unwrap();
+        }
+        guard += 1;
+        assert!(guard < 1000, "runaway loop");
+    }
+    started
+}
+
+#[test]
+fn test_ephemeral_ran_without_its_ephemeral_upstream() {
+    // From the field (05_differentials.py, 2026-11-27), see python
+    // tests/test_from_the_field.py::test_20261127_ephemeral_ran_without_its_ephemeral_upstream
+    //
+    //   load (eph) -> frame (eph) -> fg_a (output) <- pi_a (always)
+    //   load       -> fg_b (output)
+    //
+    // Second run: only pi_a changes. fg_a needs frame, frame needs load.
+    // Bug: load was skipped (its downstreams looked validated: frame a validated
+    // ephemeral, fg_b a validated output), and frame then ran without it.
+    let mut history: FxHashMap<String, String> = FxHashMap::default();
+    let mut done: FxHashSet<String> = FxHashSet::default();
+    let eph_edges = [("load", "frame")];
+    for (run, pi_a) in ["pi_a_v1", "pi_a_v2"].iter().enumerate() {
+        let strat = StrategyForTesting::new();
+        for k in done.iter() {
+            strat.already_done.borrow_mut().insert(k.clone());
+        }
+        let on_disk = Rc::clone(&strat.already_done);
+        let mut g = PPGEvaluator::new_with_history(history.clone(), strat);
+        g.add_node("load", JobKind::Ephemeral);
+        g.add_node("frame", JobKind::Ephemeral);
+        g.add_node("fg_a", JobKind::Output);
+        g.add_node("fg_b", JobKind::Output);
+        g.add_node("pi_a", JobKind::Always);
+        g.depends_on("frame", "load");
+        g.depends_on("fg_a", "frame");
+        g.depends_on("fg_a", "pi_a");
+        g.depends_on("fg_b", "load");
+        g.event_startup().unwrap();
+        let started =
+            drive_run_checking_ephemeral_upstreams(&mut g, &on_disk, &eph_edges, &[("pi_a", pi_a)]);
+        if run == 1 {
+            assert!(started.contains(&"fg_a".to_string()), "{:?}", started);
+            assert!(!started.contains(&"fg_b".to_string()), "{:?}", started);
+        }
+        history = g.new_history().unwrap();
+        done = on_disk.take();
+    }
+}

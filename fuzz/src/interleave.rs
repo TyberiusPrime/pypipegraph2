@@ -32,6 +32,12 @@
 //!   - MISSING OUTPUT: in a completed run without any failure, every
 //!     present Output job whose output was missing on "disk" at run start
 //!     must actually have run.
+//!   - EPHEMERAL INPUT: when any job starts, each of its Ephemeral upstreams
+//!     must have finished successfully *in this run* and not been cleaned up
+//!     yet - an ephemeral's output only lives in memory for the run.
+//!     (verify_order_was_topological is satisfied by a *skipped* upstream,
+//!     so it misses this; field bug 2026-11-27: a DataLoadingJob ran
+//!     although its upstream DataLoadingJob had been skipped -> KeyError)
 //! EphemeralChangedOutput is tolerated (defined behavior; counts as a
 //! failure for the oracles, and the output *is* considered written).
 //!
@@ -316,6 +322,9 @@ fn run_scenario(s: &Scenario) {
         let mut running: Vec<String> = Vec::new();
         let mut run_order: Vec<String> = Vec::new();
         let mut executed: FxHashSet<usize> = FxHashSet::default();
+        // for the ephemeral-input oracle: finished successfully in this run / cleaned up
+        let mut succeeded: FxHashSet<usize> = FxHashSet::default();
+        let mut cleaned_up: FxHashSet<usize> = FxHashSet::default();
         let mut any_failure = false;
         let mut aborted = false;
         let mut reconsiders_left = 8usize;
@@ -387,6 +396,27 @@ fn run_scenario(s: &Scenario) {
                         }
                         ready.sort(); // determinism (AFL stability)
                         let job_id = ready[sel % ready.len()].clone();
+                        // ephemeral-input oracle: the job's in-memory inputs must exist
+                        let down = name_to_idx[&job_id];
+                        for (up, d) in edges.iter() {
+                            if *d == down
+                                && kinds[*up] == JobKind::Ephemeral
+                                && (!succeeded.contains(up) || cleaned_up.contains(up))
+                            {
+                                panic!(
+                                    "EPHEMERAL INPUT missing: {} started, but its ephemeral upstream {} {} in this run\nscenario: {:?}\n{}",
+                                    job_id,
+                                    names[*up],
+                                    if cleaned_up.contains(up) {
+                                        "was already cleaned up"
+                                    } else {
+                                        "did not run (successfully)"
+                                    },
+                                    s,
+                                    g.debug_()
+                                );
+                            }
+                        }
                         tr!("assert_eq!(g.query_ready_to_run(), set!{:?});", { let mut v=ready.clone(); v.sort(); v });
                         tr!("g.event_now_running({:?}).unwrap();", job_id);
                         g.event_now_running(&job_id).unwrap_or_else(|e| {
@@ -416,6 +446,7 @@ fn run_scenario(s: &Scenario) {
                             match g.event_job_finished_success(&job_id, output) {
                                 Ok(()) => {
                                     on_disk.borrow_mut().insert(job_id.clone());
+                                    succeeded.insert(idx);
                                 }
                                 Err(PPGEvaluatorError::EphemeralChangedOutput { .. }) => {
                                     // defined behavior: the engine fails the job
@@ -451,6 +482,7 @@ fn run_scenario(s: &Scenario) {
                         });
                         // the ephemeral's output is now gone from disk
                         on_disk.borrow_mut().remove(&job_id);
+                        cleaned_up.insert(name_to_idx[&job_id]);
                         break;
                     }
                     Op::Reconsider => {

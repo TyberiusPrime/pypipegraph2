@@ -1659,10 +1659,24 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
                             .to_string(),
                     ));
                 }
-                JobState::Output(JobStateOutput::NotReady(vs))
-                | JobState::Ephemeral(JobStateEphemeral::NotReady(vs)) => match vs {
+                JobState::Output(JobStateOutput::NotReady(vs)) => match vs {
                     ValidationStatus::Unknown | ValidationStatus::Invalidated => return Ok(false),
                     ValidationStatus::Validated => {}
+                },
+                JobState::Ephemeral(JobStateEphemeral::NotReady(vs)) => match vs {
+                    ValidationStatus::Unknown | ValidationStatus::Invalidated => return Ok(false),
+                    ValidationStatus::Validated => {
+                        // validated, but it may still be required by its own
+                        // downstreams - in which case it needs us to run first.
+                        // Only once it is known not to be required may we skip.
+                        // (field bug 2026-11-27: we were skipped, then the
+                        // downstream ephemeral became required and ran without us)
+                        if Self::downstream_requirement_status(dag, jobs, downstream_idx)?
+                            != Required::No
+                        {
+                            return Ok(false);
+                        }
+                    }
                 },
                 JobState::Output(JobStateOutput::FinishedUpstreamFailure)
                 | JobState::Ephemeral(JobStateEphemeral::FinishedUpstreamFailure)
@@ -2296,10 +2310,20 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
                 Required::Unknown => return Ok(Required::Unknown),
                 Required::Yes => return Ok(Required::Yes),
                 Required::No => match jobs[downstream_idx].state {
-                    JobState::Output(JobStateOutput::NotReady(ValidationStatus::Validated))
-                    | JobState::Ephemeral(JobStateEphemeral::NotReady(
+                    JobState::Output(JobStateOutput::NotReady(ValidationStatus::Validated)) => {}
+                    JobState::Ephemeral(JobStateEphemeral::NotReady(
                         ValidationStatus::Validated,
-                    )) => {}
+                    )) => {
+                        // A validated ephemeral downstream still has to run (and
+                        // needs us) if one of *its* downstreams requires it -
+                        // which may not have been decided yet (e.g. an output
+                        // job further down whose own invariant changed).
+                        match Self::downstream_requirement_status(dag, jobs, downstream_idx)? {
+                            Required::Yes => return Ok(Required::Yes),
+                            Required::Unknown => had_unknown = true,
+                            Required::No => {}
+                        }
+                    }
 
                     JobState::Output(JobStateOutput::NotReady(ValidationStatus::Invalidated)) => {
                         error!("\tRequired::Yes");
