@@ -3467,3 +3467,100 @@ fn test_ephemeral_ran_without_its_ephemeral_upstream() {
         done = on_disk.take();
     }
 }
+
+/// Ephemeral lattice: `layers` layers of `width` ephemerals, each fully
+/// connected to the next layer; an Output `out` on top of the last layer, plus
+/// an Always `pi` (think: ParameterInvariant) feeding `out`. Optionally every
+/// ephemeral also gets its own up-to-date Output side consumer (the field-bug
+/// ingredient). Run 1 builds everything, run 2 only changes pi's output - and
+/// pi is finished as *late* as possible, so every ephemeral is validated but
+/// undecided while the engine reasons about it: the worst case for the
+/// recursive downstream_requirement_status.
+/// Returns the run-2 wall time; asserts every ephemeral ran in run 2.
+fn ephemeral_lattice_rerun(width: usize, layers: usize, side_outputs: bool) -> std::time::Duration {
+    let mut history: FxHashMap<String, String> = FxHashMap::default();
+    let mut done: FxHashSet<String> = FxHashSet::default();
+    let mut elapsed = std::time::Duration::ZERO;
+    let name = |l: usize, i: usize| format!("E{}_{}", l, i);
+    for (run, pi) in ["pi_v1", "pi_v2"].iter().enumerate() {
+        let strat = StrategyForTesting::new();
+        for k in done.iter() {
+            strat.already_done.borrow_mut().insert(k.clone());
+        }
+        let on_disk = Rc::clone(&strat.already_done);
+        let mut g = PPGEvaluator::new_with_history(history.clone(), strat);
+        for l in 0..layers {
+            for i in 0..width {
+                g.add_node(&name(l, i), JobKind::Ephemeral);
+                if l > 0 {
+                    for j in 0..width {
+                        g.depends_on(&name(l, i), &name(l - 1, j));
+                    }
+                }
+                if side_outputs {
+                    let side = format!("side_{}_{}", l, i);
+                    g.add_node(&side, JobKind::Output);
+                    g.depends_on(&side, &name(l, i));
+                }
+            }
+        }
+        g.add_node("out", JobKind::Output);
+        g.add_node("pi", JobKind::Always);
+        g.depends_on("out", "pi");
+        for i in 0..width {
+            g.depends_on("out", &name(layers - 1, i));
+        }
+        let start = std::time::Instant::now();
+        g.event_startup().unwrap();
+        let mut started: FxHashSet<String> = FxHashSet::default();
+        let mut guard = 0;
+        while !g.is_finished() {
+            let mut ready: Vec<String> = g.query_ready_to_run().into_iter().collect();
+            assert!(!ready.is_empty(), "DEADLOCK");
+            ready.sort();
+            // pi last: only when nothing else can go
+            let job = ready.iter().find(|j| *j != "pi").unwrap_or(&ready[0]).clone();
+            g.event_now_running(&job).unwrap();
+            let out = if job == "pi" { pi.to_string() } else { format!("out_{}", job) };
+            g.event_job_finished_success(&job, out).unwrap();
+            on_disk.borrow_mut().insert(job.clone());
+            started.insert(job);
+            let cu: Vec<String> = g.query_ready_for_cleanup().into_iter().collect();
+            for c in cu {
+                g.event_job_cleanup_done(&c).unwrap();
+            }
+            guard += 1;
+            assert!(guard < 100_000, "runaway loop");
+        }
+        if run == 1 {
+            elapsed = start.elapsed();
+            for l in 0..layers {
+                for i in 0..width {
+                    assert!(started.contains(&name(l, i)), "{} did not run", name(l, i));
+                }
+            }
+            assert!(started.contains("out"));
+        }
+        history = g.new_history().unwrap();
+        done = on_disk.take();
+    }
+    elapsed
+}
+
+#[test]
+fn test_ephemeral_lattice_with_side_outputs_reruns_all() {
+    // correctness half of bench_ephemeral_lattice, small enough for every test run
+    ephemeral_lattice_rerun(3, 4, true);
+    ephemeral_lattice_rerun(3, 4, false);
+}
+
+#[test]
+#[ignore] // timing exploration: cargo test --release -- --ignored --nocapture lattice
+fn bench_ephemeral_lattice() {
+    for side in [false, true] {
+        for (w, l) in [(2, 8), (2, 16), (4, 10), (2, 64), (4, 40), (10, 20), (20, 20)] {
+            let t = ephemeral_lattice_rerun(w, l, side);
+            println!("lattice side_outputs {side} width {w} layers {l}: {:?}", t);
+        }
+    }
+}

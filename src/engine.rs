@@ -1650,6 +1650,7 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
         jobs: &mut [NodeInfo],
         node_idx: NodeIndex,
     ) -> Result<bool, PPGEvaluatorError> {
+        let mut memo = FxHashMap::default(); // shared across downstreams
         let downstreams = dag.neighbors_directed(node_idx, Direction::Outgoing);
         for downstream_idx in downstreams {
             match jobs[downstream_idx as usize].state {
@@ -1671,8 +1672,12 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
                         // Only once it is known not to be required may we skip.
                         // (field bug 2026-11-27: we were skipped, then the
                         // downstream ephemeral became required and ran without us)
-                        if Self::downstream_requirement_status(dag, jobs, downstream_idx)?
-                            != Required::No
+                        if Self::downstream_requirement_status_memo(
+                            dag,
+                            jobs,
+                            downstream_idx,
+                            &mut memo,
+                        )? != Required::No
                         {
                             return Ok(false);
                         }
@@ -2007,6 +2012,20 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
     }
 
     fn propagate_job_required(dag: &mut GraphType, jobs: &mut [NodeInfo], node_idx: NodeIndex) {
+        Self::propagate_job_required_visited(dag, jobs, node_idx, &mut FxHashSet::default())
+    }
+
+    /// visited: an ephemeral reachable via several paths is only walked once
+    /// (otherwise exponential in ephemeral DAG depth, see bench_ephemeral_lattice)
+    fn propagate_job_required_visited(
+        dag: &mut GraphType,
+        jobs: &mut [NodeInfo],
+        node_idx: NodeIndex,
+        visited: &mut FxHashSet<NodeIndex>,
+    ) {
+        if !visited.insert(node_idx) {
+            return;
+        }
         let upstreams: Vec<_> = dag
             .neighbors_directed(node_idx, Direction::Incoming)
             .collect();
@@ -2016,7 +2035,9 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
                 .required = Required::Yes;
             match jobs[upstream_idx].state {
                 JobState::Always(_) | JobState::Output(_) => {}
-                JobState::Ephemeral(_) => Self::propagate_job_required(dag, jobs, upstream_idx),
+                JobState::Ephemeral(_) => {
+                    Self::propagate_job_required_visited(dag, jobs, upstream_idx, visited)
+                }
             }
         }
     }
@@ -2296,6 +2317,34 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
 
         node_idx: NodeIndex,
     ) -> Result<Required, PPGEvaluatorError> {
+        Self::downstream_requirement_status_memo(dag, jobs, node_idx, &mut FxHashMap::default())
+    }
+
+    /// downstream_requirement_status, memoized per node. The recursion into
+    /// validated ephemeral downstreams would otherwise visit every *path*
+    /// through an ephemeral DAG (exponential on wide/deep ephemeral lattices,
+    /// see bench_ephemeral_lattice). Job states and edge weights don't change
+    /// during one evaluation, so one memo per top-level query is exact.
+    fn downstream_requirement_status_memo(
+        dag: &GraphType,
+        jobs: &[NodeInfo],
+        node_idx: NodeIndex,
+        memo: &mut FxHashMap<NodeIndex, Required>,
+    ) -> Result<Required, PPGEvaluatorError> {
+        if let Some(res) = memo.get(&node_idx) {
+            return Ok(*res);
+        }
+        let res = Self::downstream_requirement_status_uncached(dag, jobs, node_idx, memo)?;
+        memo.insert(node_idx, res);
+        Ok(res)
+    }
+
+    fn downstream_requirement_status_uncached(
+        dag: &GraphType,
+        jobs: &[NodeInfo],
+        node_idx: NodeIndex,
+        memo: &mut FxHashMap<NodeIndex, Required>,
+    ) -> Result<Required, PPGEvaluatorError> {
         let downstreams = dag.neighbors_directed(node_idx, Direction::Outgoing);
         let mut had_unknown = false;
         for downstream_idx in downstreams {
@@ -2318,7 +2367,12 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
                         // needs us) if one of *its* downstreams requires it -
                         // which may not have been decided yet (e.g. an output
                         // job further down whose own invariant changed).
-                        match Self::downstream_requirement_status(dag, jobs, downstream_idx)? {
+                        match Self::downstream_requirement_status_memo(
+                            dag,
+                            jobs,
+                            downstream_idx,
+                            memo,
+                        )? {
                             Required::Yes => return Ok(Required::Yes),
                             Required::Unknown => had_unknown = true,
                             Required::No => {}
@@ -2390,6 +2444,30 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
         new_signals: &mut Vec<Signal>,
         gen: &Generation,
     ) {
+        Self::reconsider_delayed_upstreams_visited(
+            dag,
+            jobs,
+            node_idx,
+            new_signals,
+            gen,
+            &mut FxHashSet::default(),
+        )
+    }
+
+    /// visited: see propagate_job_required_visited. (A second visit would be a
+    /// no-op anyway - reconsider_job! dedups per generation, and the generation
+    /// does not advance during this walk.)
+    fn reconsider_delayed_upstreams_visited(
+        dag: &GraphType,
+        jobs: &mut [NodeInfo],
+        node_idx: NodeIndex,
+        new_signals: &mut Vec<Signal>,
+        gen: &Generation,
+        visited: &mut FxHashSet<NodeIndex>,
+    ) {
+        if !visited.insert(node_idx) {
+            return;
+        }
         let upstreams = dag.neighbors_directed(node_idx, Direction::Incoming);
         for upstream_idx in upstreams {
             match jobs[upstream_idx as usize].state {
@@ -2398,12 +2476,13 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
                 JobState::Ephemeral(state) => match state {
                     JobStateEphemeral::NotReady(_) => {
                         //new_signals.push(NewSignal!(SignalKind::ConsiderJob,upstream_idx, jobs));
-                        Self::reconsider_delayed_upstreams(
+                        Self::reconsider_delayed_upstreams_visited(
                             dag,
                             jobs,
                             upstream_idx,
                             new_signals,
                             gen,
+                            visited,
                         );
                     }
                     JobStateEphemeral::ReadyButDelayed => {

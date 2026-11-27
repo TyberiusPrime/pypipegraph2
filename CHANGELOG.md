@@ -9,6 +9,12 @@
   data), when only an output job further down had changed and the upstream had
   a second, up-to-date consumer.
 
+### Performance
+
+* Engine: requirement propagation through graphs of ephemeral jobs (e.g. layers
+  of ``DataLoadingJob``s feeding each other) was exponential in the graph's
+  depth; it is now polynomial.
+
 ## Version 3.5.0
 
 ### New features

@@ -32,6 +32,12 @@
 //!   - MISSING OUTPUT: in a completed run without any failure, every
 //!     present Output job whose output was missing on "disk" at run start
 //!     must actually have run.
+//!   - STALE OUTPUT: in a clean, complete run directly after a clean,
+//!     complete run of the same graph, every job whose output differs from
+//!     the one it produced last time (toggled + actually ran) forces each
+//!     direct downstream to run - otherwise the downstream silently keeps a
+//!     result computed from the old input. (Exception: an Ephemeral that
+//!     only feeds other Ephemerals - transitively - feeds nothing.)
 //!   - EPHEMERAL INPUT: when any job starts, each of its Ephemeral upstreams
 //!     must have finished successfully *in this run* and not been cleaned up
 //!     yet - an ephemeral's output only lives in memory for the run.
@@ -235,6 +241,8 @@ fn run_scenario(s: &Scenario) {
         b
     };
     let mut prev_outcome: Option<RunOutcome> = None;
+    // stale-output oracle: the output each job (by name) last produced successfully
+    let mut last_output: FxHashMap<String, String> = FxHashMap::default();
 
     for (_run_no, run) in s.runs.iter().enumerate() {
         let present: Vec<bool> = run.flags.iter().map(|f| !f.absent).collect();
@@ -324,6 +332,7 @@ fn run_scenario(s: &Scenario) {
         let mut executed: FxHashSet<usize> = FxHashSet::default();
         // for the ephemeral-input oracle: finished successfully in this run / cleaned up
         let mut succeeded: FxHashSet<usize> = FxHashSet::default();
+        let last_output_before_run = last_output.clone();
         let mut cleaned_up: FxHashSet<usize> = FxHashSet::default();
         let mut any_failure = false;
         let mut aborted = false;
@@ -443,10 +452,11 @@ fn run_scenario(s: &Scenario) {
                         } else {
                             let output = format!("out_{}_v{}", job_id, output_version[idx]);
                             tr!("if g.event_job_finished_success({:?}, {:?}.to_string()).is_ok() {{ on_disk.borrow_mut().insert({:?}.to_string()); }}", job_id, output, job_id);
-                            match g.event_job_finished_success(&job_id, output) {
+                            match g.event_job_finished_success(&job_id, output.clone()) {
                                 Ok(()) => {
                                     on_disk.borrow_mut().insert(job_id.clone());
                                     succeeded.insert(idx);
+                                    last_output.insert(job_id.clone(), output);
                                 }
                                 Err(PPGEvaluatorError::EphemeralChangedOutput { .. }) => {
                                     // defined behavior: the engine fails the job
@@ -563,6 +573,50 @@ fn run_scenario(s: &Scenario) {
                     panic!(
                         "MISSING OUTPUT not rebuilt: {} (output absent at run start, run completed without failures, job never ran)\nscenario: {:?}\n{}",
                         names[idx],
+                        s,
+                        g.debug_()
+                    );
+                }
+            }
+        }
+
+        // stale-output oracle: a changed output must rerun its direct
+        // downstreams. Only after a clean, complete previous run of the same
+        // graph - then every edge's recorded input is that previous output.
+        let prev_clean_same_graph = prev_outcome
+            .as_ref()
+            .is_some_and(|p| !p.aborted && !p.any_failure && p.sig == sig);
+        if prev_clean_same_graph && !aborted && !any_failure {
+            for (up, down) in edges.iter() {
+                let up_name = &names[*up];
+                let changed = succeeded.contains(up)
+                    && match (last_output_before_run.get(up_name), last_output.get(up_name)) {
+                        (Some(before), Some(now)) => before != now,
+                        _ => false, // no previous output to compare against
+                    };
+                // an ephemeral whose (transitive) consumers are all ephemeral
+                // feeds nothing, so it may legitimately stay unrun
+                let feeds_something = |start: usize| {
+                    let mut stack = vec![start];
+                    let mut seen: FxHashSet<usize> = FxHashSet::default();
+                    while let Some(x) = stack.pop() {
+                        if !seen.insert(x) {
+                            continue;
+                        }
+                        if kinds[x] != JobKind::Ephemeral {
+                            return true;
+                        }
+                        stack.extend(edges.iter().filter(|(u, _)| *u == x).map(|(_, d)| *d));
+                    }
+                    false
+                };
+                if changed && !executed.contains(down) && feeds_something(*down) {
+                    panic!(
+                        "STALE OUTPUT: {}'s output changed ({:?} -> {:?}), but its downstream {} did not run\nscenario: {:?}\n{}",
+                        up_name,
+                        last_output_before_run.get(up_name),
+                        last_output.get(up_name),
+                        names[*down],
                         s,
                         g.debug_()
                     );

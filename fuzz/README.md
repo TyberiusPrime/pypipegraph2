@@ -214,13 +214,21 @@ oracles**:
 * **convergence**: an unchanged re-run after a clean, fully successful run
   must not run any Output job, and every Ephemeral it does run must have a
   direct downstream that also ran,
+* **stale output**: in a clean, complete run directly after a clean,
+  complete run of the same graph, every job whose output changed (toggled
+  *and* actually ran) forces each direct downstream to run. This is the
+  missed-rerun check: without it, an invalidation bug just leaves a silently
+  outdated result behind (the other oracles only check deleted outputs and
+  spurious reruns). Verified against a mutant engine that ignores
+  `is_history_altered`; `seeds_interleave/stale_output_min` is the minimal
+  trigger (Always N0 -> Output N1, N0 toggled in run 2),
 * **ephemeral input**: when any job starts, each of its Ephemeral upstreams
   must have finished successfully *in this run* and not been cleaned up yet
   (an ephemeral's output only lives in memory for the run).
   `verify_order_was_topological` is satisfied by a *skipped* upstream, so it
   does not catch this.
 
-The last three catch spurious-rerun / missed-rerun logic bugs — a bug class
+The last four catch spurious-rerun / missed-rerun logic bugs — a bug class
 that never deadlocks and is invisible to `fuzz_history`.
 
 ## Input encoding
