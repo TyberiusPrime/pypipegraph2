@@ -1807,6 +1807,60 @@ class TestsFromTheField:
         assert read("doit") == "2"
         assert read("b") == "8"
 
+    def test_20261127_ephemeral_ran_without_its_ephemeral_upstream(self):
+        """expression_frame (DictEntryLoadingJob) ran
+        although its upstream (DictEntryLoadingJob)
+        never ran in that run -> KeyError reading the upstream's dict entry.
+
+            load (ephemeral) -> frame (ephemeral) -> fg_a
+            load             -> fg_b
+
+        Second run: only fg_a's own input changes. fg_a needs frame, frame
+        needs load - but load is skipped and frame runs anyway.
+        Requires fg_b: an up-to-date second (output) consumer of load.
+        (Found by randomized search, then minimized.)
+        """
+        objects = {}
+
+        def build(fg_a_param):
+            def load():
+                return UseInputHashesForOutput("L")
+
+            def frame(objects=objects):
+                return UseInputHashesForOutput(objects["load"] + "F")
+
+            def fg_a(of, objects=objects):
+                of.write_text(objects["frame"])
+
+            def fg_b(of, objects=objects):
+                of.write_text(objects["load"])
+
+            job_load = ppg.DictEntryLoadingJob(
+                "load", objects, "load", load, depend_on_function=False
+            )
+            job_frame = ppg.DictEntryLoadingJob(
+                "frame", objects, "frame", frame, depend_on_function=False
+            )
+            job_frame.depends_on(job_load)
+            job_a = ppg.FileGeneratingJob("fg_a", fg_a, depend_on_function=False)
+            job_a.depends_on(job_frame)
+            job_a.depends_on_params(fg_a_param)
+            ppg.FileGeneratingJob("fg_b", fg_b, depend_on_function=False).depends_on(
+                job_load
+            )
+
+        build(1)
+        ppg.run()
+        assert read("fg_a") == "LF"
+        assert read("fg_b") == "L"
+
+        ppg.new()
+        objects.clear()
+        build(2)
+        ppg.run()  # failed: frame -> KeyError 'load'
+        assert read("fg_a") == "LF"
+        assert read("fg_b") == "L"
+
 
 def gen_20211221(func):
     global do_fail
