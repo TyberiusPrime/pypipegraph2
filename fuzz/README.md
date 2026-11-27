@@ -1,12 +1,18 @@
 # ppg2 fuzzers (cargo-afl)
 
-Two targets:
+Three targets:
 
 * `fuzz_history` (`src/main.rs`, seeds in `seeds/`) — the original
   multi-run history fuzzer, strictly serial execution. Documented below.
 * `fuzz_interleave` (`src/interleave.rs`, seeds in `seeds_interleave/`) —
   the advanced target: concurrent-execution interleavings plus semantic
-  oracles. See [fuzz_interleave](#fuzz_interleave) at the end.
+  oracles. See [fuzz_interleave](#fuzz_interleave).
+* `fuzz_jobgen` (`src/jobgen.rs`, seeds in `seeds_jobgen/`) — fuzz_interleave
+  plus a JobGeneratingJob, i.e. multi-pass sessions. See
+  [fuzz_jobgen](#fuzz_jobgen) at the end.
+
+`fuzz_interleave` and `fuzz_jobgen` share their scenario code
+(`src/interleave_core.rs`).
 
 # fuzz_history
 
@@ -131,6 +137,37 @@ downstreams; `all_downstreams_validated_or_upstream_failed` waits for it).
 See `test_ephemeral_ran_without_its_ephemeral_upstream` in `src/tests.rs`
 and `test_20261127_ephemeral_ran_without_its_ephemeral_upstream` in
 `tests/test_from_the_field.py`.
+
+### jobgen_pruned_leaf_ephemeral_reruns (fuzz_jobgen, 2026-11-27) — **fixed 2026-11-27**
+
+    N0 (generator) ; N3 (eph) -> N4 (output, generated)
+
+An ephemeral whose only consumers are *generated* jobs is a leaf in pass 0
+(its consumers don't exist yet), and `prune_leaf_ephemerals` removes it from
+the dag at startup. `new_history()` then throws its history away:
+
+* its job-output keys, via the "did not finish -> drop history so it reruns"
+  branch, and
+* for a pruned *chain* (`eph -> eph`, both leaves in pass 0) also the edge
+  history between them, via the "edge no longer in the dag" filter.
+
+In pass 1 it is invalidated for lack of history (the 2026-06-10 no-job-history
+rule) and reruns - in *every* session, although nothing changed and its
+consumers validate. Trips the CONVERGENCE oracle (ephemeral ran, no
+downstream ran); a 5-minute AFL campaign produced 135 inputs, all this class.
+Confirmed in python: a `DictEntryLoadingJob` used only by a generated
+`FileGeneratingJob` is called once per session; without the
+JobGeneratingJob, once in total. Wasted work, not wrong results.
+
+**Fix:** a leaf ephemeral pruned at startup is treated like a job that isn't
+in the graph at all - `new_history()` keeps its job history and the history
+of its edges untouched (`prune_leaf_ephemerals` is the only place nodes leave
+the dag). Both halves are needed: the job history alone leaves pruned *chains*
+rerunning. See `test_jobgen_pruned_leaf_ephemeral_keeps_history` in
+`src/tests.rs` (single loader + chain) and
+`test_20261127_loader_used_only_by_generated_jobs_reruns_every_session` in
+`tests/test_from_the_field.py`. With the fix, all 135 AFL inputs pass and a
+fresh 5-minute fuzz_jobgen campaign (1.37M execs) finds nothing.
 
 ### interleave_deadlock_* (fuzz_interleave, campaign 2026-06-12) — **fixed 2026-06-12**
 
@@ -272,3 +309,46 @@ cargo-afl afl fuzz -i seeds_interleave -o out_interleave target/release/fuzz_int
 Triage is the same as for `fuzz_history` (binary reads stdin outside of
 AFL, `PPG2_FUZZ_DUMP=1` dumps the decoded scenario, panic messages include
 the engine's `debug_()` dump).
+
+# fuzz_jobgen
+
+Models what a `JobGeneratingJob` does to a session (python/pypipegraph2
+graph.py + runner.py): the run finishes without the generated jobs (pass 0),
+raises `_RunAgain`, and a **new evaluator** runs pass 1 on the generated jobs
+plus their transitive upstreams only - everything else that ran in pass 0 is
+pruned (`_apply_pruning`). Pass 1 starts from pass 0's `new_history()` and
+on-disk state, so ephemerals cleaned up in pass 0 must run again, and jobs that
+failed in pass 0 replay their failure instead of running
+(`job_failed_last_time`).
+
+Scope of the model: one generator (an Always node, nothing depends on it),
+one level of generation, generated jobs only depend on existing jobs or each
+other (never the reverse). The generated set varies between sessions through
+the usual per-run `absent` flag; without the generator present, its jobs don't
+exist that session.
+
+## Oracles
+
+All fuzz_interleave oracles - order and ephemeral input per pass, the others
+per session (all passes together) - plus:
+
+* **output ran twice**: an Output job that succeeded in pass 0 and re-enters
+  pass 1 as an upstream of a generated job must validate, not rerun.
+
+## Input encoding
+
+2 header bytes, then exactly the fuzz_interleave encoding:
+
+```
+byte 0     generator node = b % n (forced to kind Always)
+byte 1     generated mask: bit i -> node i is generated (never the generator)
+```
+
+With no generator (`fuzz_interleave`) the harness is the unchanged single-pass
+model (verified input-by-input against the previous harness on ~1700 inputs).
+
+```bash
+cargo-afl afl fuzz -i seeds_jobgen -o out_jobgen target/release/fuzz_jobgen
+```
+
+`seeds_jobgen/` = the `seeds_interleave/` inputs with a few header variants.

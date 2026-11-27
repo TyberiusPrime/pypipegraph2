@@ -713,6 +713,16 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
                         let node_idx_a = self.job_id_to_node_idx.get(job_id_a);
                         let node_idx_b = self.job_id_to_node_idx.get(job_id_b);
                         match (node_idx_a, node_idx_b) {
+                            (Some(node_idx_a), Some(node_idx_b))
+                                if !self.dag.contains_node(*node_idx_a)
+                                    || !self.dag.contains_node(*node_idx_b) =>
+                            {
+                                // an end was pruned as a leaf ephemeral at startup
+                                // (prune_leaf_ephemerals, the only place nodes leave
+                                // the dag): like a job that isn't in the graph at
+                                // all, keep the edge's history
+                                true
+                            }
                             (Some(node_idx_a), Some(node_idx_b)) => {
                                 self.dag.edge_weight(*node_idx_a, *node_idx_b).is_some()
                             }
@@ -746,6 +756,17 @@ impl<T: PPGEvaluatorStrategy> PPGEvaluator<T> {
             // for that we use the ones stored on the downstream jobs.
 
             let key = job.job_id.to_string();
+            if job.state == JobState::Ephemeral(JobStateEphemeral::FinishedSkipped)
+                && !self.dag.contains_node(idx as NodeIndex)
+            {
+                // pruned as a leaf ephemeral at startup (prune_leaf_ephemerals):
+                // it had no consumers this run - keep its history untouched, like
+                // a job that isn't in the graph at all. Dropping it (as below for
+                // jobs that 'did not finish') made it rerun next time - e.g. a
+                // DataLoadingJob used only by jobs a JobGeneratingJob creates
+                // reran every session (fuzz_jobgen, 2026-11-27).
+                continue;
+            }
             let job_was_success = job.history_output.is_some();
             let input_name_key = format!("{}!!!", job.job_id);
             if job_was_success {

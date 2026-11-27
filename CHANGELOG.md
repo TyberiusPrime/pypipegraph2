@@ -8,6 +8,9 @@
   upstream had been skipped (-> ``KeyError``/``AttributeError`` on the missing
   data), when only an output job further down had changed and the upstream had
   a second, up-to-date consumer.
+* A ``DataLoadingJob`` (or other ephemeral job) used only by jobs that a
+  ``JobGeneratingJob`` creates was rerun in every session, although nothing had
+  changed.
 
 ### Performance
 

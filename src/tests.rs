@@ -3564,3 +3564,69 @@ fn bench_ephemeral_lattice() {
         }
     }
 }
+
+/// One session with a JobGeneratingJob, as python's graph.py/runner.py run it:
+/// pass 0 = the graph without the generated job `out` (so the ephemeral chain
+/// feeding it is a leaf and gets pruned), pass 1 = `out` plus its upstreams,
+/// on pass 0's history. Returns the jobs started in pass 1.
+fn jobgen_session(
+    history: &mut FxHashMap<String, String>,
+    done: &mut FxHashSet<String>,
+    chain: &[&str], // ephemerals, chain[0] -> chain[1] -> ... -> out
+) -> Vec<String> {
+    let mut started_pass1 = Vec::new();
+    for pass in 0..2 {
+        let strat = StrategyForTesting::new();
+        for k in done.iter() {
+            strat.already_done.borrow_mut().insert(k.clone());
+        }
+        let on_disk = Rc::clone(&strat.already_done);
+        let mut g = PPGEvaluator::new_with_history(history.clone(), strat);
+        if pass == 0 {
+            g.add_node("generator", JobKind::Always);
+        }
+        for (i, e) in chain.iter().enumerate() {
+            g.add_node(e, JobKind::Ephemeral);
+            if i > 0 {
+                g.depends_on(e, chain[i - 1]);
+            }
+        }
+        if pass == 1 {
+            g.add_node("out", JobKind::Output);
+            g.depends_on("out", chain[chain.len() - 1]);
+        }
+        g.event_startup().unwrap();
+        let eph_edges: Vec<(&str, &str)> = chain.windows(2).map(|w| (w[0], w[1])).collect();
+        let started = drive_run_checking_ephemeral_upstreams(&mut g, &on_disk, &eph_edges, &[]);
+        if pass == 1 {
+            started_pass1 = started;
+        }
+        *history = g.new_history().unwrap();
+        *done = on_disk.take();
+    }
+    started_pass1
+}
+
+#[test]
+fn test_jobgen_pruned_leaf_ephemeral_keeps_history() {
+    // fuzz_jobgen 2026-11-27: an ephemeral used only by generated jobs is a
+    // pruned leaf in pass 0. new_history() used to drop its history (and, for
+    // a chain, the edge history between the pruned ephemerals), so it reran in
+    // every session although nothing changed.
+    for chain in [&["load"][..], &["load", "frame"][..]] {
+        let mut history = FxHashMap::default();
+        let mut done = FxHashSet::default();
+        let first = jobgen_session(&mut history, &mut done, chain);
+        assert!(first.contains(&"out".to_string()), "{:?}", first);
+        for session in 2..=3 {
+            let started = jobgen_session(&mut history, &mut done, chain);
+            assert!(
+                started.is_empty(),
+                "chain {:?}, session {}: nothing changed, nothing should run in pass 1, but started {:?}",
+                chain,
+                session,
+                started
+            );
+        }
+    }
+}

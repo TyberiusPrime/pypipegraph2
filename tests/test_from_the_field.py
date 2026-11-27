@@ -1861,6 +1861,45 @@ class TestsFromTheField:
         assert read("fg_a") == "LF"
         assert read("fg_b") == "L"
 
+    def test_20261127_loader_used_only_by_generated_jobs_reruns_every_session(self):
+        """Found by fuzz_jobgen: a DataLoadingJob whose only consumers are
+        created by a JobGeneratingJob is a leaf in the first pass (its consumers
+        don't exist yet) and gets pruned - and new_history() dropped its history,
+        so it reran in every session, although nothing changed.
+        (Without the JobGeneratingJob it is loaded once, as it should be.)
+        """
+        calls = Path("load_calls")
+        calls.write_text("")
+
+        def build():
+            objects = {}
+
+            def load(calls=calls):
+                calls.write_text(calls.read_text() + "x")
+                return UseInputHashesForOutput("data")
+
+            job_load = ppg.DictEntryLoadingJob(
+                "load", objects, "load", load, depend_on_function=False
+            )
+
+            def gen(objects=objects, job_load=job_load):
+                def write(of, objects=objects):
+                    of.write_text(objects["load"])
+
+                ppg.FileGeneratingJob(
+                    "generated_out", write, depend_on_function=False
+                ).depends_on(job_load)
+
+            ppg.JobGeneratingJob("gen", gen, depend_on_function=False)
+
+        for session in range(3):
+            if session:
+                ppg.new()
+            build()
+            ppg.run()
+            assert read("generated_out") == "data"
+            assert read("load_calls") == "x"  # was: one more 'x' per session
+
 
 def gen_20211221(func):
     global do_fail

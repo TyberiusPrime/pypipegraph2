@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "fuzz_interleave"
 path = "src/interleave.rs"
 
+[[bin]]
+name = "fuzz_jobgen"
+path = "src/jobgen.rs"
+
 [dependencies]
 # must match the cargo-afl version (currently 0.18.1 in the nix store wrapper)
 afl = "=0.18.1"
