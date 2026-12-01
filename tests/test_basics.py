@@ -1740,11 +1740,10 @@ class TestPypipegraph2:
         b.depends_on(jobA)
         with pytest.raises(ppg.JobsFailed):
             ppg.run()
-        e = (
-            ppg.global_pipegraph.dir_config.error_dir
-            / ppg.global_pipegraph.time_str
-            / "0_exception.txt"
-        ).read_text()
+        err_files = list((ppg.global_pipegraph.dir_config.error_dir
+            / ppg.global_pipegraph.time_str).glob("*_exception.txt"))
+        assert len(err_files) == 1
+        e = err_files[0].read_text()
         assert "KeyError" in e
         assert "ValueError" in e
         assert e.index("ValueError") < e.index("KeyError")

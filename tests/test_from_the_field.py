@@ -1900,6 +1900,46 @@ class TestsFromTheField:
             assert read("generated_out") == "data"
             assert read("load_calls") == "x"  # was: one more 'x' per session
 
+    def test_func_job_colission_inside_gen_job(self):
+        def gen():
+            def write_out(of):  # pyright: ignore[reportRedeclaration]
+                of.write_text("A")
+
+            ppg.FileGeneratingJob("out/A", write_out)
+
+            def write_out(of):  # noqa: F811  same qualname, different __code__
+                of.write_text("B")
+
+            ppg.FileGeneratingJob("out/B", write_out)
+
+        ppg.JobGeneratingJob("gen", gen)
+        with pytest.raises(ppg.JobsFailed):
+            ppg.run()
+        assert (
+            ppg.global_pipegraph.last_run_result["gen"].outcome
+            == ppg.enums.JobOutcome.Failed
+        )
+        assert isinstance(
+            ppg.global_pipegraph.last_run_result["gen"].payload,
+            ppg.JobError,
+        )
+        assert "JobRedefinitionError" in str(
+            ppg.global_pipegraph.last_run_result["gen"].payload
+        )
+        # the half defined out/B must not be in the graph (and thus not be run)
+        assert "out/B" not in ppg.global_pipegraph.jobs
+        assert not Path("out/B").exists()
+        err_files = list(
+            (
+                ppg.global_pipegraph.dir_config.error_dir
+                / ppg.global_pipegraph.time_str
+            ).glob("*_exception.txt")
+        )
+        assert len(err_files) == 1
+        err = err_files[0].read_text()
+        assert "AttributeError" not in err
+        assert "created twice with different functions" in err
+
 
 def gen_20211221(func):
     global do_fail
@@ -2005,7 +2045,7 @@ class TestFunctionHashing:
             return 24 + 37
 
         jobA = ppg.DataLoadingJob("a", lambda: UseInputHashesForOutput(a_function()))
-        jobA.depends_on_func(a_function, 'a_function')
+        jobA.depends_on_func(a_function, "a_function")
 
         jobB = ppg.FileGeneratingJob(
             "b", lambda of: of.write_text(str(a_function())) and counter("b_count")
@@ -2022,12 +2062,12 @@ class TestFunctionHashing:
         # fmt: on
 
         jobA = ppg.DataLoadingJob("a", lambda: UseInputHashesForOutput(a_function()))
-        jobA.depends_on_func(a_function, 'a_function')
+        jobA.depends_on_func(a_function, "a_function")
         jobB = ppg.FileGeneratingJob(
             "b", lambda of: of.write_text(str(a_function())) and counter("b_count")
         )
         jobB.depends_on(jobA)
-        jobB.depends_on_params('redoit') # so we have to rerun jobA, go get the data
+        jobB.depends_on_params("redoit")  # so we have to rerun jobA, go get the data
         ppg.run()
         assert Path("b_count").read_text() == "2"
         assert Path("b").read_text() == str(24 + 37)

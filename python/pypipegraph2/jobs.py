@@ -50,6 +50,8 @@ python_version = ".".join(
 )  # we only care about major.minor
 
 DependsOnInvariant = namedtuple("DependsOnInvariant", ["invariant", "self"])
+
+
 class _JobTupleHints:
     """Turn job.depends_on*(...) on a job tuple into an explanation,
     instead of a bare AttributeError"""
@@ -82,6 +84,7 @@ class PlotJobTuple(
         ".cache.calc for the data function's inputs and helpers,"
         " .plot for helpers of the plot function"
     )
+
 
 type Jobs = Job | Sequence[Job]
 # what Job.depends_on accepts: a job, a job id, a (nested) sequence of those,
@@ -307,11 +310,11 @@ class Job:
                 0  # lower priority jobs get run before high priority jobs
             )
         self._validate()
-        self.readd()
         if not hasattr(
             self, "_pruned"
         ):  # first definition. Otherwise we are a deduped job that has been initialized
             self._pruned = False
+        self.readd()
 
     def __str__(self):
         return f"{self.__class__.__name__}: {getattr(self, 'job_id', '*no_init*')}"
@@ -357,7 +360,8 @@ class Job:
     def readd(self):
         """Readd this job to the current global pipegraph
         (possibly the *new* global pipegraph).
-        Without any dependencies!
+        It delegates to job._handle_function_dependency for live created 
+        dependencies.
         """
         from . import global_pipegraph
 
@@ -366,7 +370,12 @@ class Job:
         if global_pipegraph is None:
             raise ValueError("Must instantiate a pipegraph before creating any Jobs")
 
+        j = None
+        if hasattr(self, "depend_on_function") and self.depend_on_function:
+            j = self._handle_function_dependency(self.callback)
         global_pipegraph.add(self)
+        if j is not None:
+            self.depends_on(j)
 
     def _handle_function_dependency(self, func):
         while hasattr(
@@ -394,7 +403,8 @@ class Job:
                 func, self.job_id, check_non_locals=False
             )
         self.func_invariant = func_invariant  # we only store it so ppg1.compatibility ignore_code_changes can prune it
-        self.depends_on(func_invariant)
+        # self.depends_on(func_invariant)
+        return func_invariant
 
     def use_resources(self, resources: Resources):
         if not isinstance(resources, Resources):
@@ -763,12 +773,12 @@ class MultiFileGeneratingJob(Job):
             allowed_non_locals,
             ":::".join(str(x) for x in self.files),
         )
+        self.callback = self.generating_function
         if len(self.files) != len(set(self.files)):
             raise ValueError(
                 "Paths were present multiple times in files argument. Fix your input"
             )
         self.org_files = self.files
-        Job.__init__(self, [str(x) for x in self.files], resources)
         self._single_file = False
         self.empty_ok = empty_ok
         self.always_capture_output = always_capture_output
@@ -776,6 +786,7 @@ class MultiFileGeneratingJob(Job):
         self.stderr = "not captured"
         self.pid = None
         self.que_priority = -2  # bdefore data loading at least.
+        Job.__init__(self, [str(x) for x in self.files], resources)
 
     def __getitem__(self, key):
         if not self._lookup:
@@ -860,11 +871,6 @@ class MultiFileGeneratingJob(Job):
             temp = {ii: f for (f, ii) in temp}
             lookup = [temp[ii] for ii in range(len(temp))]
         return sorted(abs_files), lookup
-
-    def readd(self):
-        super().readd()
-        if self.depend_on_function:
-            self._handle_function_dependency(self.generating_function)
 
     # def callback(self):
     # self.generating_function(*self.get_input())
@@ -2294,12 +2300,8 @@ class DataLoadingJob(Job, _InputHashAwareJobMixin):
         self.depend_on_function = depend_on_function
         _verify_function_outside_variables(load_function, allowed_non_locals, job_id)
         self.load_function = load_function
+        self.callback = load_function
         super().__init__([job_id], resources=resources)
-
-    def readd(self):
-        super().readd()
-        if self.depend_on_function:
-            self._handle_function_dependency(self.load_function)
 
     def run(self, runner, historical_output):
         load_res = self.load_function()
@@ -2454,11 +2456,6 @@ class AttributeLoadingJob(
 
     def store_hash(self, value):
         setattr(self.object, "_" + self.attribute_name + "_hash", value)
-
-    def readd(self):  # Todo: refactor
-        super().readd()
-        if self.depend_on_function:
-            self._handle_function_dependency(self.callback)
 
     def run(self, runner, historical_output):
         current_hash = self._derive_output_name(runner)
@@ -2676,11 +2673,6 @@ class JobGeneratingJob(Job):
         self.callback = callback
         self.last_run_id = None
         super().__init__([job_id])
-
-    def readd(self):  # Todo: refactor
-        super().readd()
-        if self.depend_on_function:
-            self._handle_function_dependency(self.callback)
 
     def output_needed(self, runner):
         if runner.run_id != self.last_run_id:
@@ -2996,6 +2988,7 @@ class SharedMultiFileGeneratingJob(MultiFileGeneratingJob, _InputHashAwareJobMix
         self.generating_function = self._validate_func_argument(
             generating_function, allowed_non_locals, ":::".join([str(x) for x in files])
         )
+        self.callback = self.generating_function
         self.depend_on_function = depend_on_function
 
         try:
@@ -3028,7 +3021,6 @@ class SharedMultiFileGeneratingJob(MultiFileGeneratingJob, _InputHashAwareJobMix
             )
 
         init_files = self.files + [self.output_dir_prefix]
-        Job.__init__(self, [str(x) for x in init_files], resources)
 
         self.empty_ok = empty_ok
         self.always_capture_output = always_capture_output
@@ -3038,6 +3030,7 @@ class SharedMultiFileGeneratingJob(MultiFileGeneratingJob, _InputHashAwareJobMix
         self.remove_build_dir_on_error = remove_build_dir_on_error
         self.remove_unused = remove_unused
         self.building = False
+        Job.__init__(self, [str(x) for x in init_files], resources)
 
     def depends_on(self, *args, **kwargs):
         # make sure that we throw away the _target_folder if the dependency list changes.
@@ -3055,7 +3048,7 @@ class SharedMultiFileGeneratingJob(MultiFileGeneratingJob, _InputHashAwareJobMix
             # log_debug(f"Falling back to wrapped function {self.job_id}")
         func_invariant = FunctionInvariant(func, self.job_id)
         self.func_invariant = func_invariant  # we only store it so ppg1.compatibility ignore_code_changes can prune it
-        self.depends_on(func_invariant)
+        return func_invariant
 
     @property
     def target_folder(self):
